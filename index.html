@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HEMU SKI — 方形雪块字 · three.js v5</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#ecd8b4;font-family:system-ui,"Noto Sans SC",sans-serif}
+  #app{position:fixed;inset:0} canvas{display:block}
+  #ui{position:fixed;left:16px;top:16px;z-index:10;background:rgba(13,27,38,.80);color:#f4f7fa;
+      padding:12px 14px;border-radius:12px;backdrop-filter:blur(6px);max-width:330px}
+  #ui h1{font-size:15px;margin:0 0 4px}
+  #ui p{font-size:12px;line-height:1.6;margin:0 0 10px;color:#b9cbdc}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+  .word{font-size:15px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+        width:96px;padding:6px 8px;border-radius:8px;border:1px solid #3a5a74;background:#12293d;color:#fff}
+  button{padding:6px 11px;border-radius:8px;border:0;background:#e8862e;color:#fff;font-weight:600;cursor:pointer;font-size:12px}
+  button.ghost{background:#1f6fa8} button.on{background:#f4f7fa;color:#12293d}
+  label{font-size:12px;color:#b9cbdc}
+  input[type=range]{width:100px}
+  #hint{position:fixed;right:14px;bottom:12px;color:#8fa9bf;font-size:12px;z-index:10}
+  #count{color:#8fd0ff;font-size:12px}
+</style>
+<script type="importmap">{ "imports": { "three": "./vendor/three.module.js" } }</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="ui">
+  <h1>❄️ HEMU SKI · 方形雪块字 v5</h1>
+  <p>字由一颗颗方形雪块砌成：一格一立方块（圆角、块间留缝）、每块明暗和角度略有手作差，笔画芯部再向前多砌一层做厚度。InstancedMesh 一次绘制全部方块。<span id="count"></span></p>
+  <div class="row">
+    <input class="word" id="w1" value="HEMU" maxlength="6" spellcheck="false">
+    <input class="word" id="w2" value="SKI" maxlength="6" spellcheck="false">
+  </div>
+  <div class="row">
+    <button id="replay">重新砌</button>
+    <button id="full" class="ghost">直接砌满</button>
+  </div>
+  <div class="row">
+    <label>背景</label>
+    <button data-bg="dawn" class="bgbtn on">晨光(菜单)</button>
+    <button data-bg="night" class="bgbtn ghost">夜蓝</button>
+    <button data-bg="day" class="bgbtn ghost">雪天</button>
+  </div>
+  <div class="row">
+    <label>块大小</label><input id="cell" type="range" min="58" max="105" value="68">
+    <label>粗细</label><input id="thresh" type="range" min="16" max="55" value="30">
+  </div>
+  <div class="row">
+    <label>降雪</label><input id="fall" type="range" min="0" max="100" value="55">
+  </div>
+</div>
+<div id="hint">拖动旋转 · 滚轮缩放</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { RoundedBoxGeometry } from './vendor/RoundedBoxGeometry.js';
+
+// ---------------- renderer / scene ----------------
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+document.getElementById('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const BGS = {
+  dawn:  { bg:new THREE.Color(0xecd8b4), fog:0xecd8b4, hemiSky:0xdcecf5, hemiGnd:0x8093a8, sun:0xffe8c0, sunI:2.1, amb:1.05, sh:0.16 },
+  night: { bg:new THREE.Color(0x0d1b26), fog:0x0d1b26, hemiSky:0xbfd9ee, hemiGnd:0x33475e, sun:0xfff1d6, sunI:2.2, amb:1.15, sh:0.27 },
+  day:   { bg:new THREE.Color(0xbcd3e6), fog:0xbcd3e6, hemiSky:0xeaf4ff, hemiGnd:0x5d748c, sun:0xffffff, sunI:2.0, amb:1.25, sh:0.22 },
+};
+let bgKey = 'dawn';
+scene.background = BGS.dawn.bg.clone();
+scene.fog = new THREE.Fog(BGS.dawn.fog, 42, 100);
+
+const camera = new THREE.PerspectiveCamera(40, innerWidth/innerHeight, 0.1, 220);
+let camTheta = 0.05, camPhi = 1.21, camR = 26;
+function placeCam(){
+  camera.position.set(Math.sin(camTheta)*Math.sin(camPhi)*camR, Math.cos(camPhi)*camR + 0.4, Math.cos(camTheta)*Math.sin(camPhi)*camR);
+  camera.lookAt(0, 0.1, 0);
+}
+placeCam();
+
+const hemi = new THREE.HemisphereLight(0xdcecf5, 0x8093a8, 1.05); scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffe8c0, 2.1);
+sun.position.set(-7, 10, 17); sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left=-20; sun.shadow.camera.right=20; sun.shadow.camera.top=16; sun.shadow.camera.bottom=-16;
+sun.shadow.camera.far = 80; sun.shadow.bias = -0.0004;
+scene.add(sun);
+const rim = new THREE.DirectionalLight(0x9fc4e8, 0.8); rim.position.set(12, 4, -6); scene.add(rim);
+const front = new THREE.DirectionalLight(0xffffff, 0.35); front.position.set(4, 1, 20); scene.add(front);
+
+// shadow catcher behind the letters
+const catcher = new THREE.Mesh(new THREE.PlaneGeometry(90, 60), new THREE.ShadowMaterial({ opacity: 0.20 }));
+catcher.position.z = -1.5; catcher.receiveShadow = true; scene.add(catcher);
+
+// ---------------- text mask ----------------
+const MW = 1024, MH = 512;
+function drawRaw(line1, line2){
+  const c = document.createElement('canvas'); c.width=MW; c.height=MH;
+  const ctx = c.getContext('2d', { willReadFrequently:true });
+  ctx.fillStyle='#fff'; ctx.textBaseline='middle';
+  const drawLine = (txt, cy)=>{
+    if(!txt) return;
+    let size = 205;
+    const setF = ()=> ctx.font = `900 ${size}px Arial, sans-serif`;
+    setF();
+    const track = size*0.10;
+    const totalW = ()=> [...txt].reduce((a,ch)=> a + ctx.measureText(ch).width, 0) + track*(txt.length-1);
+    if (totalW() > MW*0.90){ size = Math.floor(size*MW*0.90/totalW()); setF(); }
+    let cx = MW/2 - totalW()/2;
+    ctx.textAlign = 'left';
+    for (const ch of txt){ ctx.fillText(ch, cx, cy); cx += ctx.measureText(ch).width + track; }
+  };
+  drawLine(line1, MH*0.255);
+  drawLine(line2, MH*0.745);
+  const d = ctx.getImageData(0,0,MW,MH).data;
+  const raw = new Float32Array(MW*MH);
+  for (let i=0;i<MW*MH;i++) raw[i] = d[i*4+3]/255;
+  return raw;
+}
+function blur(src0, radius, passes){
+  let src = src0, dst = new Float32Array(MW*MH);
+  for (let p=0;p<passes;p++){
+    for (let y=0;y<MH;y++){ const yo=y*MW;
+      for (let x=0;x<MW;x++){
+        let s=0,n=0;
+        for (let k=-radius;k<=radius;k++){ const xx=x+k; if(xx<0||xx>=MW) continue; s+=src[yo+xx]; n++; }
+        dst[yo+x]=s/n;
+      } }
+    [src,dst]=[dst,src];
+    for (let y=0;y<MH;y++) for (let x=0;x<MW;x++){
+      let s=0,n=0;
+      for (let k=-radius;k<=radius;k++){ const yy=y+k; if(yy<0||yy>=MH) continue; s+=src[yy*MW+x]; n++; }
+      dst[y*MW+x]=s/n;
+    }
+    [src,dst]=[dst,src];
+  }
+  return src;
+}
+const sample = (arr,u,v)=>{
+  const x = Math.min(MW-1, Math.max(0, Math.round(u*(MW-1))));
+  const y = Math.min(MH-1, Math.max(0, Math.round(v*(MH-1))));
+  return arr[y*MW+x];
+};
+const hash2 = (a,b)=>{ const h = Math.sin(a*127.1 + b*311.7) * 43758.5453; return h - Math.floor(h); };
+
+// ---------------- square snow blocks ----------------
+const WORLD_W = 25.5, WORLD_H = 12.75;
+let cell = 0.68, threshold = 0.30;
+let blocks = [];           // {x,y,z,delay,tint,front}
+let inst = null;
+const blockMat = new THREE.MeshStandardMaterial({ roughness:0.94, metalness:0 });
+const dummy = new THREE.Object3D();
+const cA = new THREE.Color(0xffffff), cB = new THREE.Color(0xd9e9f6), tmpC = new THREE.Color();
+
+function buildBlocks(l1, l2){
+  const raw = drawRaw(l1, l2);
+  const dil = blur(raw, 2, 2);
+  const mid = blur(raw, 3, 2);
+  const cols = Math.round(WORLD_W/cell), rows = Math.round(WORLD_H/cell);
+  const occ = new Uint8Array(cols*rows), coreG = new Float32Array(cols*rows), covG = new Float32Array(cols*rows);
+  for (let r=0;r<rows;r++) for (let c=0;c<cols;c++){
+    const u = (c+0.5)/cols, v = (r+0.5)/rows;
+    let cov = 0;
+    for (let sy=0;sy<3;sy++) for (let sx=0;sx<3;sx++)
+      cov += sample(dil, (c+(sx+0.5)/3)/cols, (r+(sy+0.5)/3)/rows);
+    cov /= 9;
+    covG[r*cols+c] = cov;
+    occ[r*cols+c] = cov >= threshold ? 1 : 0;
+    coreG[r*cols+c] = sample(mid, u, v);
+  }
+  // bridge pass x1, gated by the cell's own coverage: fill only near-stroke
+  // 1-cell gaps (diagonal junctions of S/K), never counters or letter gaps
+  {
+    const add = [];
+    for (let r=0;r<rows;r++) for (let c=0;c<cols;c++){
+      if (occ[r*cols+c] || covG[r*cols+c] < 0.13) continue;
+      const L = c>0 && occ[r*cols+c-1], R = c<cols-1 && occ[r*cols+c+1];
+      const T = r>0 && occ[(r-1)*cols+c], B = r<rows-1 && occ[(r+1)*cols+c];
+      if ((L&&R) || (T&&B)) add.push(r*cols+c);
+    }
+    add.forEach(i=> occ[i]=1);
+  }
+  blocks = [];
+  for (let r=0;r<rows;r++) for (let c=0;c<cols;c++){
+    if (!occ[r*cols+c]) continue;
+    const x = (c+0.5)/cols*WORLD_W - WORLD_W/2;
+    const y = WORLD_H/2 - (r+0.5)/rows*WORLD_H;
+    const core = coreG[r*cols+c];
+    const h1 = hash2(c*3.1, r*7.7), h2 = hash2(r*5.3, c*9.2);
+    blocks.push({ x, y, z:0, front:false,
+      jx:(h1-0.5)*0.035, jy:(h2-0.5)*0.035, rot:(h1-0.5)*0.045, rotX:(h2-0.5)*0.03,
+      tint: 0.90 + h2*0.16, delay: (rows-r)*0.028 + h1*0.22 });
+    if (core > 0.86) // stroke core: one more block toward the viewer
+      blocks.push({ x:x+(h2-0.5)*0.03, y:y+(h1-0.5)*0.03, z:cell*0.92, front:true,
+        jx:0, jy:0, rot:(h2-0.5)*0.05, rotX:(h1-0.5)*0.03,
+        tint: 0.97 + h1*0.10, delay: (rows-r)*0.028 + h1*0.22 + 0.12 });
+  }
+  if (inst){ scene.remove(inst); inst.dispose(); }
+  const geoB = new RoundedBoxGeometry(cell*0.94, cell*0.94, cell*0.94, 2, cell*0.14);
+  inst = new THREE.InstancedMesh(geoB, blockMat, Math.max(1, blocks.length));
+  inst.castShadow = true; inst.receiveShadow = true;
+  blocks.forEach((b,i)=>{
+    tmpC.copy(cB).lerp(cA, Math.min(1, b.tint));
+    if (!b.front) tmpC.multiplyScalar(0.96);
+    inst.setColorAt(i, tmpC);
+  });
+  if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+  scene.add(inst);
+  document.getElementById('count').textContent = `（共 ${blocks.length} 块）`;
+  buildT = 0; built = false;
+  seedSparkles();
+}
+let buildT = 0, built = false;
+const BUILD_LEN = 2.4;
+function updateBlocks(dt){
+  if (built) return;
+  buildT += dt;
+  let allDone = true;
+  const m = new THREE.Matrix4();
+  blocks.forEach((b,i)=>{
+    let t = (buildT - b.delay) / 0.5;
+    if (t < 1) allDone = false;
+    t = Math.min(1, Math.max(0, t));
+    const e = 1 - Math.pow(1-t, 3);
+    const pop = t <= 0 ? 0 : (0.7 + 0.3*e) * (t >= 1 ? 1 : (1 + Math.sin(e*Math.PI)*0.06));
+    dummy.position.set(b.x + b.jx, b.y + b.jy, b.z);
+    dummy.rotation.set(b.rotX * e, 0, b.rot * e);
+    dummy.scale.setScalar(Math.max(0.0001, pop));
+    dummy.updateMatrix();
+    inst.setMatrixAt(i, dummy.matrix);
+  });
+  inst.instanceMatrix.needsUpdate = true;
+  if (allDone && buildT > BUILD_LEN) built = true;
+}
+
+// ---------------- sparkles on front faces ----------------
+const SPK = 1300;
+const spkPos = new Float32Array(SPK*3);
+const spkGeo = new THREE.BufferGeometry();
+spkGeo.setAttribute('position', new THREE.BufferAttribute(spkPos, 3));
+const spkMat = new THREE.PointsMaterial({ size:0.085, color:0xffffff, transparent:true, opacity:0.85,
+  blending:THREE.AdditiveBlending, depthWrite:false });
+const sparkles = new THREE.Points(spkGeo, spkMat); scene.add(sparkles);
+function seedSparkles(){
+  const fronts = blocks.filter(b=>b.front), bases = blocks.filter(b=>!b.front);
+  const pool = fronts.length ? fronts.concat(bases) : bases;
+  for (let n=0;n<SPK;n++){
+    const b = pool[Math.floor(Math.random()*pool.length)] || {x:0,y:0,z:0};
+    spkPos[n*3]   = b.x + (Math.random()-0.5)*cell*0.8;
+    spkPos[n*3+1] = b.y + (Math.random()-0.5)*cell*0.8;
+    spkPos[n*3+2] = b.z + cell*0.5 + 0.03;
+  }
+  spkGeo.attributes.position.needsUpdate = true;
+}
+
+// ---------------- falling snow ----------------
+const FLAKES = 6000;
+const fPos = new Float32Array(FLAKES*3), fSpeed = new Float32Array(FLAKES), fPhase = new Float32Array(FLAKES);
+function resetFlake(i, randomY){
+  fPos[i*3]=(Math.random()-0.5)*36;
+  fPos[i*3+1]= randomY ? (Math.random()-0.5)*24 : 11+Math.random()*3;
+  fPos[i*3+2]= -3 + Math.random()*11;
+  fSpeed[i]=0.9+Math.random()*1.5; fPhase[i]=Math.random()*Math.PI*2;
+}
+for (let i=0;i<FLAKES;i++) resetFlake(i, true);
+const fGeo = new THREE.BufferGeometry();
+fGeo.setAttribute('position', new THREE.BufferAttribute(fPos, 3));
+const flakeTex = (()=>{ const c=document.createElement('canvas'); c.width=c.height=64;
+  const g=c.getContext('2d'); const gr=g.createRadialGradient(32,32,2,32,32,30);
+  gr.addColorStop(0,'rgba(255,255,255,1)'); gr.addColorStop(0.55,'rgba(255,255,255,.85)'); gr.addColorStop(1,'rgba(255,255,255,0)');
+  g.fillStyle=gr; g.fillRect(0,0,64,64); return new THREE.CanvasTexture(c); })();
+scene.add(new THREE.Points(fGeo, new THREE.PointsMaterial({ size:0.15, map:flakeTex, transparent:true, depthWrite:false, opacity:0.95 })));
+
+// ---------------- ui ----------------
+const params = new URLSearchParams(location.search);
+const w1 = document.getElementById('w1'), w2 = document.getElementById('w2');
+function rebuildAll(){ buildBlocks(
+  w1.value.toUpperCase().replace(/[^A-Z0-9 ]/g,''),
+  w2.value.toUpperCase().replace(/[^A-Z0-9 ]/g,'')); }
+w1.addEventListener('input', rebuildAll);
+w2.addEventListener('input', rebuildAll);
+document.getElementById('replay').addEventListener('click', ()=>{ buildT = 0; built = false; });
+document.getElementById('full').addEventListener('click', ()=>{ buildT = 99; built = false; updateBlocks(0); buildT = 99; });
+document.getElementById('cell').addEventListener('input', e=>{ cell = e.target.value/100; rebuildAll(); });
+document.getElementById('thresh').addEventListener('input', e=>{ threshold = e.target.value/100; rebuildAll(); });
+let fallRate = 0.55;
+document.getElementById('fall').addEventListener('input', e=> fallRate = e.target.value/100);
+
+function setBg(key){
+  bgKey = key; const b = BGS[key];
+  scene.background.copy(b.bg); scene.fog.color.set(b.fog);
+  hemi.color.set(b.hemiSky); hemi.groundColor.set(b.hemiGnd); hemi.intensity = b.amb;
+  sun.color.set(b.sun); sun.intensity = b.sunI;
+  catcher.material.opacity = b.sh;
+  document.body.style.background = '#'+b.bg.getHexString();
+  document.querySelectorAll('.bgbtn').forEach(el=> el.classList.toggle('on', el.dataset.bg===key));
+}
+document.querySelectorAll('.bgbtn').forEach(el=> el.addEventListener('click', ()=> setBg(el.dataset.bg)));
+if (params.get('bg')) setBg(params.get('bg'));
+if (params.has('full')){ /* handled in loop: fast-forward */ }
+
+let dragging=false, px=0, py=0;
+renderer.domElement.addEventListener('pointerdown', e=>{ dragging=true; px=e.clientX; py=e.clientY; });
+addEventListener('pointerup', ()=> dragging=false);
+addEventListener('pointermove', e=>{ if(!dragging) return;
+  camTheta -= (e.clientX-px)*0.005;
+  camPhi = Math.min(1.45, Math.max(0.6, camPhi-(e.clientY-py)*0.005));
+  px=e.clientX; py=e.clientY; placeCam(); });
+addEventListener('wheel', e=>{ camR = Math.min(50, Math.max(12, camR+e.deltaY*0.02)); placeCam(); }, { passive:true });
+
+rebuildAll();
+if (params.has('full')){ buildT = 99; updateBlocks(0.016); }
+
+// ---------------- loop ----------------
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+  updateBlocks(dt);
+  spkMat.opacity = built ? 0.55 + Math.sin(t*2.7)*0.3 : 0;
+  const active = Math.floor(FLAKES*fallRate);
+  for (let i=0;i<FLAKES;i++){
+    if (i >= active){ fPos[i*3+1] = -60; continue; }
+    fPos[i*3+1] -= fSpeed[i]*dt;
+    fPos[i*3]   += Math.sin(t*1.4+fPhase[i])*dt*0.35;
+    if (fPos[i*3+1] < -12) resetFlake(i, false);
+  }
+  fGeo.attributes.position.needsUpdate = true;
+  renderer.render(scene, camera);
+}
+animate();
+addEventListener('resize', ()=>{ camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+</script>
+</body>
+</html>

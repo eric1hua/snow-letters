@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snow Letters — 雪堆成英文字母 · three.js</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0d1b26;font-family:system-ui,"Noto Sans SC",sans-serif}
+  #app{position:fixed;inset:0}
+  canvas{display:block}
+  #ui{position:fixed;left:16px;top:16px;z-index:10;background:rgba(13,27,38,.78);color:#f4f7fa;
+      padding:12px 14px;border-radius:12px;backdrop-filter:blur(6px);max-width:320px}
+  #ui h1{font-size:15px;margin:0 0 4px}
+  #ui p{font-size:12px;line-height:1.6;margin:0 0 10px;color:#b9cbdc}
+  #ui .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  #word{font-size:16px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+        width:130px;padding:6px 8px;border-radius:8px;border:1px solid #3a5a74;background:#12293d;color:#fff}
+  button{padding:6px 12px;border-radius:8px;border:0;background:#e8862e;color:#fff;font-weight:600;cursor:pointer}
+  button.ghost{background:#1f6fa8}
+  label{font-size:12px;color:#b9cbdc}
+  input[type=range]{width:110px}
+  #hint{position:fixed;right:14px;bottom:12px;color:#8fa9bf;font-size:12px;z-index:10}
+</style>
+<script type="importmap">{ "imports": { "three": "./vendor/three.module.js" } }</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="ui">
+  <h1>❄️ 雪堆成英文字母</h1>
+  <p>原理：把文字画到离屏 Canvas → 采样成高度场 mask → 地面网格按 mask 隆起成雪堆；雪花落到堆面就消失、堆同时长高。改词即重堆。</p>
+  <div class="row">
+    <input id="word" value="SNOW" maxlength="7" spellcheck="false">
+    <button id="replay">重新堆</button>
+    <button id="shotBtn" class="ghost">直接堆满</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label>堆高</label><input id="maxH" type="range" min="40" max="200" value="115">
+    <label>降雪</label><input id="fall" type="range" min="0" max="100" value="60">
+  </div>
+</div>
+<div id="hint">拖动旋转 · 滚轮缩放</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.getElementById('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d1b26);
+scene.fog = new THREE.Fog(0x0d1b26, 30, 70);
+
+const camera = new THREE.PerspectiveCamera(42, innerWidth/innerHeight, 0.1, 200);
+let camTheta = 0.0, camPhi = 0.92, camR = 24;
+function placeCam(){
+  camera.position.set(
+    Math.sin(camTheta)*Math.sin(camPhi)*camR,
+    Math.cos(camPhi)*camR + 2,
+    Math.cos(camTheta)*Math.sin(camPhi)*camR);
+  camera.lookAt(0, 0.4, 0);
+}
+placeCam();
+
+scene.add(new THREE.HemisphereLight(0xbfd9ee, 0x2a3f52, 1.15));
+const sun = new THREE.DirectionalLight(0xfff1d6, 2.2);
+sun.position.set(-8, 14, 6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left=-16; sun.shadow.camera.right=16;
+sun.shadow.camera.top=12; sun.shadow.camera.bottom=-12;
+scene.add(sun);
+const rim = new THREE.DirectionalLight(0x7fb2e0, 0.7);
+rim.position.set(10, 6, -10); scene.add(rim);
+
+// ---------- text -> height mask ----------
+const MW = 512, MH = 256;
+const maskCanvas = document.createElement('canvas'); maskCanvas.width=MW; maskCanvas.height=MH;
+let mask = new Float32Array(MW*MH);       // blurred 0..1
+let maskSharp = new Float32Array(MW*MH);  // unblurred, for landing test
+
+function buildMask(word){
+  const ctx = maskCanvas.getContext('2d', { willReadFrequently:true });
+  ctx.clearRect(0,0,MW,MH);
+  ctx.fillStyle = '#fff'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  let size = 190;
+  ctx.font = `900 ${size}px Arial, sans-serif`;
+  const w = ctx.measureText(word).width;
+  if (w > MW*0.92){ size = Math.floor(size * MW*0.92 / w); ctx.font = `900 ${size}px Arial, sans-serif`; }
+  ctx.fillText(word, MW/2, MH/2 + size*0.04);
+  const data = ctx.getImageData(0,0,MW,MH).data;
+  const raw = new Float32Array(MW*MH);
+  for (let i=0;i<MW*MH;i++) raw[i] = data[i*4+3]/255;
+  maskSharp = raw;
+  // box blur x3 -> soft mound slopes, like real piled snow (angle of repose)
+  let src = raw, dst = new Float32Array(MW*MH);
+  for (let pass=0; pass<3; pass++){
+    const r = 4;
+    for (let y=0;y<MH;y++) for (let x=0;x<MW;x++){
+      let s=0, n=0;
+      for (let k=-r;k<=r;k++){
+        const xx=x+k; if (xx<0||xx>=MW) continue;
+        s += src[y*MW+xx]; n++;
+      }
+      dst[y*MW+x] = s/n;
+    }
+    [src,dst] = [dst,src];
+    for (let y=0;y<MH;y++) for (let x=0;x<MW;x++){
+      let s=0, n=0;
+      for (let k=-r;k<=r;k++){
+        const yy=y+k; if (yy<0||yy>=MH) continue;
+        s += src[yy*MW+x]; n++;
+      }
+      dst[y*MW+x] = s/n;
+    }
+    [src,dst] = [dst,src];
+  }
+  mask = src;
+}
+function sampleMask(arr, u, v){ // u,v in 0..1, bilinear
+  const x = Math.min(MW-1.001, Math.max(0, u*(MW-1)));
+  const y = Math.min(MH-1.001, Math.max(0, v*(MH-1)));
+  const x0=Math.floor(x), y0=Math.floor(y), fx=x-x0, fy=y-y0;
+  const a=arr[y0*MW+x0], b=arr[y0*MW+x0+1], c=arr[(y0+1)*MW+x0], d=arr[(y0+1)*MW+x0+1];
+  return (a*(1-fx)+b*fx)*(1-fy) + (c*(1-fx)+d*fx)*fy;
+}
+
+// ---------- snow ground (heightfield) ----------
+const WORLD_W = 24, WORLD_D = 12, SEG_X = 340, SEG_Z = 170;
+const geo = new THREE.PlaneGeometry(WORLD_W, WORLD_D, SEG_X, SEG_Z);
+geo.rotateX(-Math.PI/2);
+const pos = geo.attributes.position;
+const baseXZ = new Float32Array(pos.count*2);
+for (let i=0;i<pos.count;i++){ baseXZ[i*2]=pos.getX(i); baseXZ[i*2+1]=pos.getZ(i); }
+const colors = new Float32Array(pos.count*3);
+geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+const groundMat = new THREE.MeshStandardMaterial({ vertexColors:true, roughness:0.94, metalness:0 });
+const ground = new THREE.Mesh(geo, groundMat);
+ground.receiveShadow = true; ground.castShadow = true;
+scene.add(ground);
+
+let maxHeight = 1.15;
+let pile = 0;               // 0..1 growth
+const params = new URLSearchParams(location.search);
+if (params.has('full')) pile = 1;
+
+function noise2(x, z){ return Math.sin(x*1.9+Math.sin(z*1.3)*2.0)*0.5 + Math.sin(z*2.7+x*0.8)*0.35 + Math.sin((x+z)*5.1)*0.15; }
+
+function heightAt(x, z, p){
+  const u = x/WORLD_W + 0.5, v = z/WORLD_D + 0.5;
+  if (u<0||u>1||v<0||v>1) return 0;
+  const m = sampleMask(mask, u, v);
+  const mound = Math.pow(m, 0.75);
+  const detail = 1 + noise2(x, z)*0.10*m;
+  const groundBase = 0.10 + noise2(x*0.6+9, z*0.6)*0.045; // snowfield, everywhere
+  return groundBase + mound * maxHeight * p * detail;
+}
+
+const cTop = new THREE.Color(0xffffff), cSlope = new THREE.Color(0xdcecf8), cGround = new THREE.Color(0xe9f2fa);
+function rebuildGround(){
+  for (let i=0;i<pos.count;i++){
+    const x = baseXZ[i*2], z = baseXZ[i*2+1];
+    const h = heightAt(x, z, pile);
+    pos.setY(i, h);
+    const u = x/WORLD_W+0.5, v = z/WORLD_D+0.5;
+    const m = (u>=0&&u<=1&&v>=0&&v<=1) ? sampleMask(mask, u, v) : 0;
+    const c = m > 0.55 ? cTop : (m > 0.12 ? cSlope : cGround);
+    // sparkle-ish variation
+    const s = 0.97 + ((Math.sin(x*37.7)*Math.cos(z*41.3)) * 0.5 + 0.5) * 0.05;
+    colors[i*3]=c.r*s; colors[i*3+1]=c.g*s; colors[i*3+2]=c.b*s;
+  }
+  pos.needsUpdate = true;
+  geo.attributes.color.needsUpdate = true;
+  geo.computeVertexNormals();
+}
+
+// ---------- falling snow ----------
+const FLAKES = 7000;
+const fPos = new Float32Array(FLAKES*3);
+const fSpeed = new Float32Array(FLAKES);
+const fPhase = new Float32Array(FLAKES);
+function resetFlake(i, randomY){
+  fPos[i*3]   = (Math.random()-0.5)*WORLD_W*1.15;
+  fPos[i*3+1] = randomY ? Math.random()*13 : 11 + Math.random()*3;
+  fPos[i*3+2] = (Math.random()-0.5)*WORLD_D*1.4;
+  fSpeed[i] = 0.9 + Math.random()*1.4;
+  fPhase[i] = Math.random()*Math.PI*2;
+}
+for (let i=0;i<FLAKES;i++) resetFlake(i, true);
+const fGeo = new THREE.BufferGeometry();
+fGeo.setAttribute('position', new THREE.BufferAttribute(fPos, 3));
+const flakeTex = (()=>{ // soft round flake sprite
+  const c=document.createElement('canvas'); c.width=c.height=64;
+  const g=c.getContext('2d'); const gr=g.createRadialGradient(32,32,2,32,32,30);
+  gr.addColorStop(0,'rgba(255,255,255,1)'); gr.addColorStop(0.55,'rgba(255,255,255,.85)'); gr.addColorStop(1,'rgba(255,255,255,0)');
+  g.fillStyle=gr; g.fillRect(0,0,64,64);
+  return new THREE.CanvasTexture(c);
+})();
+const flakes = new THREE.Points(fGeo, new THREE.PointsMaterial({
+  size:0.14, map:flakeTex, transparent:true, depthWrite:false, opacity:0.95, color:0xffffff }));
+scene.add(flakes);
+
+// ---------- interaction ----------
+let dragging=false, px=0, py=0;
+renderer.domElement.addEventListener('pointerdown', e=>{ dragging=true; px=e.clientX; py=e.clientY; });
+addEventListener('pointerup', ()=> dragging=false);
+addEventListener('pointermove', e=>{
+  if(!dragging) return;
+  camTheta -= (e.clientX-px)*0.005;
+  camPhi = Math.min(1.35, Math.max(0.25, camPhi - (e.clientY-py)*0.005));
+  px=e.clientX; py=e.clientY; placeCam();
+});
+addEventListener('wheel', e=>{ camR = Math.min(45, Math.max(10, camR + e.deltaY*0.02)); placeCam(); }, { passive:true });
+
+const wordInput = document.getElementById('word');
+function rebuild(word){
+  buildMask(word || 'SNOW');
+  rebuildGround();
+}
+wordInput.addEventListener('input', ()=>{ rebuild(wordInput.value.toUpperCase().replace(/[^A-Z0-9 ]/g,'')); });
+document.getElementById('replay').addEventListener('click', ()=>{ pile = 0; });
+document.getElementById('shotBtn').addEventListener('click', ()=>{ pile = 1; rebuildGround(); });
+document.getElementById('maxH').addEventListener('input', e=>{ maxHeight = e.target.value/100; rebuildGround(); });
+
+rebuild(wordInput.value);
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+let fallRate = 0.6, lastPileShown = -1;
+document.getElementById('fall').addEventListener('input', e=> fallRate = e.target.value/100);
+
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  if (pile < 1){
+    pile = Math.min(1, pile + dt*0.045);           // ~22s to full pile
+    if (Math.abs(pile - lastPileShown) > 0.008){ rebuildGround(); lastPileShown = pile; }
+  }
+  const active = Math.floor(FLAKES * fallRate);
+  for (let i=0;i<FLAKES;i++){
+    if (i >= active){ fPos[i*3+1] = -50; continue; }
+    fPos[i*3+1] -= fSpeed[i]*dt;
+    fPos[i*3]   += Math.sin(t*1.4 + fPhase[i])*dt*0.35;
+    const x=fPos[i*3], y=fPos[i*3+1], z=fPos[i*3+2];
+    if (y <= heightAt(x, z, pile)) resetFlake(i, false); // landed on the pile -> flake consumed
+  }
+  fGeo.attributes.position.needsUpdate = true;
+  renderer.render(scene, camera);
+}
+animate();
+
+addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
